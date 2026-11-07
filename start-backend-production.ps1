@@ -36,6 +36,32 @@ if ($storedHash -notmatch "^scrypt:v1:[0-9a-fA-F]+:[0-9a-fA-F]+:[0-9]+$") {
   exit 1
 }
 
+$financialNames = @(
+  'SUPPLIER_SETTLEMENT_MODE', 'SUPPLIER_SETTLEMENT_ENABLE_PRODUCTION',
+  'SUPPLIER_SETTLEMENT_ORIGIN', 'SUPPLIER_SETTLEMENT_ADMIN_HASH',
+  'SUPPLIER_SETTLEMENT_OPERATOR', 'SUPPLIER_SETTLEMENT_SQL_USER',
+  'SUPPLIER_SETTLEMENT_SQL_PASSWORD', 'SUPPLIER_SETTLEMENT_INTEGRATION_GUID'
+)
+$financial = @{}
+foreach ($name in $financialNames) {
+  $value = [Environment]::GetEnvironmentVariable($name, 'User')
+  if (-not [string]::IsNullOrWhiteSpace($value)) { $financial[$name] = $value }
+}
+if ($financial.ContainsKey('SUPPLIER_SETTLEMENT_MODE') -and $financial['SUPPLIER_SETTLEMENT_MODE'] -notin @('disabled', 'production')) {
+  throw 'Unsupported financial mode in Windows User Environment. No backend process was stopped.'
+}
+if ($financial['SUPPLIER_SETTLEMENT_MODE'] -eq 'production') {
+  foreach ($name in $financialNames) {
+    if (-not $financial.ContainsKey($name)) { throw "Financial configuration missing: $name. No backend process was stopped." }
+  }
+  if ($financial['SUPPLIER_SETTLEMENT_ENABLE_PRODUCTION'] -ne '1' -or
+      $financial['SUPPLIER_SETTLEMENT_ORIGIN'] -ne 'https://flow.altiryaq-pharma.com' -or
+      $financial['SUPPLIER_SETTLEMENT_ADMIN_HASH'] -notmatch '^scrypt:[a-f0-9]{32}:[a-f0-9]{64}$' -or
+      $financial['SUPPLIER_SETTLEMENT_INTEGRATION_GUID'] -notmatch '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$') {
+    throw 'Financial production configuration is incomplete or malformed. No backend process was stopped.'
+  }
+}
+
 $backendPids = @(Get-BackendListenerPids)
 if ($backendPids.Count -gt 0) {
   if (-not $Restart) {
@@ -62,7 +88,13 @@ if ($backendPids.Count -gt 0) {
 }
 
 $env:STOCK_CHECK_PIN_HASH = $storedHash
+$previousFinancial = @{}
 try {
+  foreach ($name in $financialNames) {
+    $previousFinancial[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    if ($financial.ContainsKey($name)) { [Environment]::SetEnvironmentVariable($name, $financial[$name], 'Process') }
+  }
   $process = Start-Process `
     -FilePath "node" `
     -ArgumentList @("backend/server.js") `
@@ -70,6 +102,11 @@ try {
     -WindowStyle Hidden `
     -PassThru
 } finally {
+  foreach ($name in $financialNames) {
+    [Environment]::SetEnvironmentVariable($name, $previousFinancial[$name], 'Process')
+  }
+  $financial.Clear()
+  $previousFinancial.Clear()
   Remove-Item Env:\STOCK_CHECK_PIN_HASH -ErrorAction SilentlyContinue
   $storedHash = $null
 }

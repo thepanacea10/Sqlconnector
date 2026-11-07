@@ -177,7 +177,7 @@ function poolKey(settings) {
   });
 }
 
-export { sql };
+export { sql, buildSqlConfig };
 
 export async function closePool() {
   if (activePool) {

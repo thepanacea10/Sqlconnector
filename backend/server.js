@@ -24,6 +24,7 @@ import { processAssistantMessage } from './services/aiAssistant.js';
 import { askSqlAssistant } from './services/sqlAiAssistant.js';
 import { startTelegramBot } from './telegramBot.js';
 import stockcountRoutes from './routes/stockcountRoutes.js';
+import { configuredSupplierSettlementRouter } from './routes/supplierSettlementRoutes.js';
 import {
   checkStockCheckLoginLimit,
   checkStockCheckSearchLimit,
@@ -41,6 +42,7 @@ const port = Number(process.env.API_PORT || 3001);
 const packageInfo = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8'));
 const appVersion = packageInfo.version || '0.0.0';
 
+app.use('/api/supplier-settlements', await configuredSupplierSettlementRouter());
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/v1/stockcount', stockcountRoutes);
