@@ -774,115 +774,85 @@ export async function getSupplierPayments(id) {
   return result.recordset || [];
 }
 
+export function supplierStatementQuery(dateRange) {
+  const period = dateRange
+    ? `CASE WHEN movements.[date] < CONVERT(DATETIME, @dateFrom, 120) THEN -1
+        WHEN movements.[date] >= DATEADD(DAY, 1, CONVERT(DATETIME, @dateTo, 120)) THEN 1
+        ELSE 0 END`
+    : '0';
+  return `
+    SELECT movements.*, ${period} AS period
+    FROM (
+      SELECT mr.Person_No AS supplierId, mr.Movementrestrictions_Date AS [date],
+        mr.Movementrestrictions_No AS refNo, 1 AS sortOrder,
+        ISNULL(invoiceTotals.total, 0) * ISNULL(acc.Account_kind, 1) AS balanceAmount,
+        CASE WHEN ISNULL(mr.Case_Invoice, 0) = 0 THEN 1 ELSE 0 END AS visible
+      FROM dbo.The_Movementrestrictions mr
+      INNER JOIN dbo.The_Account acc ON acc.Account_No = mr.Account_No
+      ${supplierInvoiceTotalApply}
+      WHERE mr.Person_No = @id AND mr.Account_No IN (${purchaseAccountNumbers})
+      UNION ALL
+      SELECT ov.Person_No, ov.Date_paid, MIN(ov.Outstandingvalues_No), 2,
+        -SUM(ISNULL(ov.Value_paid, 0)),
+        MAX(CASE WHEN ISNULL(linkedInvoice.Case_Invoice, 0) = 0 THEN 1 ELSE 0 END)
+      FROM dbo.The_Outstandingvalues ov
+      LEFT JOIN dbo.The_Movementrestrictions linkedInvoice
+        ON linkedInvoice.Movementrestrictions_No = ov.Movementrestrictions_No
+      WHERE ov.Person_No = @id AND ov.Account_No IN (${purchaseAccountNumbers})
+      GROUP BY ov.Person_No, ov.Account_No, ov.Date_paid, ISNULL(ov.Type_Payment, N''),
+        ov.User_No, ov.Item_Add, ov.CashBook_No, ISNULL(ov.Computer_Name, N''), ISNULL(ov.Comment, N'')
+    ) movements
+    ORDER BY movements.supplierId, movements.[date], movements.sortOrder, movements.refNo
+  `;
+}
+
+export function supplierStatementRows(movements, { showArchived = false, dateRange = null } = {}) {
+  let balance = 0;
+  let openingBalance = 0;
+  let lastDate = null;
+  const rows = [];
+  for (const movement of movements) {
+    if (movement.period === 1) continue;
+    const amount = Number(movement.balanceAmount);
+    balance += amount;
+    if (movement.period === -1 || (dateRange && !movement.date)) {
+      openingBalance = balance;
+      continue;
+    }
+    lastDate = movement.date ?? lastDate;
+    // A partially archived payment stays intact: visibility applies to its whole group.
+    if (!showArchived && !movement.visible) continue;
+    const payment = movement.sortOrder === 2;
+    rows.push({
+      date: movement.date,
+      description: (payment ? 'سداد مورد رقم ' : 'فاتورة شراء رقم ') + movement.refNo,
+      debit: Math.max(amount, 0),
+      credit: Math.max(-amount, 0),
+      refNo: movement.refNo,
+      rowType: payment ? 'payment' : 'purchase-invoice',
+      runningBalance: balance,
+      openingBalance
+    });
+  }
+
+  // The first row is the balance read by Flow, including any hidden trailing movements.
+  if (movements.length && (!rows.length || rows.at(-1).runningBalance !== balance)) {
+    rows.push({
+      date: dateRange ? formatDateInputValue(dateRange.toDate) : lastDate,
+      description: dateRange ? 'رصيد نهاية الفترة شامل الحركات المخفية' : 'رصيد الحساب شامل الحركات المخفية',
+      debit: 0, credit: 0, refNo: null, rowType: 'balance',
+      runningBalance: balance, openingBalance
+    });
+  }
+  return rows.slice(-250).reverse();
+}
+
 export async function getSupplierStatement(id, options = {}) {
   const showArchived = parseBooleanOption(options.showArchived, false);
   const dateRange = parseOptionalStatementDateRange(options);
-  const invoiceArchiveFilter = showArchived ? '' : 'AND ISNULL(mr.Case_Invoice, 0) = 0';
-  const invoiceDateFilter = statementDateFilter('mr.Movementrestrictions_Date', dateRange);
-  const paymentDateFilter = statementDateFilter('ov.Date_paid', dateRange);
-  const paymentArchiveFilter = showArchived ? '' : 'AND (linkedInvoice.Movementrestrictions_No IS NULL OR ISNULL(linkedInvoice.Case_Invoice, 0) = 0)';
-  const statementRowsQuery = `
-    SELECT
-      mr.Movementrestrictions_Date AS [date],
-      N'فاتورة شراء رقم ' + CONVERT(NVARCHAR(30), mr.Movementrestrictions_No) AS description,
-      CASE WHEN ISNULL(invoiceTotals.total, 0) * ISNULL(acc.Account_kind, 1) > 0 THEN ISNULL(invoiceTotals.total, 0) * ISNULL(acc.Account_kind, 1) ELSE 0 END AS debit,
-      CASE WHEN ISNULL(invoiceTotals.total, 0) * ISNULL(acc.Account_kind, 1) < 0 THEN ABS(ISNULL(invoiceTotals.total, 0) * ISNULL(acc.Account_kind, 1)) ELSE 0 END AS credit,
-      ISNULL(invoiceTotals.total, 0) * ISNULL(acc.Account_kind, 1) AS balanceAmount,
-      CAST(1 AS int) AS sortOrder,
-      mr.Movementrestrictions_No AS refNo,
-      N'purchase-invoice' AS rowType
-    FROM dbo.The_Movementrestrictions mr
-    INNER JOIN dbo.The_Account acc ON acc.Account_No = mr.Account_No
-    ${supplierInvoiceTotalApply}
-    WHERE mr.Person_No = @id
-      AND mr.Account_No IN (${purchaseAccountNumbers})
-      ${invoiceArchiveFilter}
-      ${invoiceDateFilter}
-    UNION ALL
-    SELECT
-      paymentRows.[date],
-      N'سداد مورد رقم ' + CONVERT(NVARCHAR(30), paymentRows.paymentRootNo) AS description,
-      paymentRows.amount AS debit,
-      CAST(0 AS money) AS credit,
-      paymentRows.balanceAmount,
-      CAST(2 AS int) AS sortOrder,
-      paymentRows.paymentRootNo AS refNo,
-      N'payment' AS rowType
-    FROM (
-      SELECT
-        MIN(grouped.Outstandingvalues_No) AS paymentRootNo,
-        MIN(grouped.Date_paid) AS [date],
-        ABS(SUM(ISNULL(grouped.Value_paid, 0))) AS amount,
-        -SUM(ISNULL(grouped.Value_paid, 0)) AS balanceAmount
-      FROM (
-        SELECT
-          ov.Outstandingvalues_No,
-          ov.Value_paid,
-          ov.Date_paid,
-          ov.Person_No,
-          ov.Account_No,
-          ov.User_No,
-          ov.Type_Payment,
-          ov.Item_Add,
-          ov.CashBook_No,
-          ov.Computer_Name,
-          ov.Comment
-        FROM dbo.The_Outstandingvalues ov
-        LEFT JOIN dbo.The_Movementrestrictions linkedInvoice ON linkedInvoice.Movementrestrictions_No = ov.Movementrestrictions_No
-        WHERE ov.Person_No = @id
-          ${paymentArchiveFilter}
-          ${paymentDateFilter}
-      ) grouped
-      GROUP BY
-        grouped.Person_No,
-        grouped.Account_No,
-        grouped.Date_paid,
-        ISNULL(grouped.Type_Payment, N''),
-        grouped.User_No,
-        grouped.Item_Add,
-        grouped.CashBook_No,
-        ISNULL(grouped.Computer_Name, N''),
-        ISNULL(grouped.Comment, N'')
-    ) paymentRows
-  `;
-
-  const query = `
-    SELECT TOP (250)
-      statementRows.[date],
-      statementRows.description,
-      statementRows.debit,
-      statementRows.credit,
-      statementRows.refNo,
-      statementRows.rowType,
-      (
-        SELECT SUM(balanceRows.balanceAmount)
-        FROM (
-          ${statementRowsQuery}
-        ) balanceRows
-        WHERE balanceRows.[date] IS NOT NULL
-          AND (
-            balanceRows.[date] < statementRows.[date]
-            OR (
-              balanceRows.[date] = statementRows.[date]
-              AND (
-                balanceRows.sortOrder < statementRows.sortOrder
-                OR (
-                  balanceRows.sortOrder = statementRows.sortOrder
-                  AND balanceRows.refNo <= statementRows.refNo
-                )
-              )
-            )
-          )
-      ) AS runningBalance
-    FROM (
-      ${statementRowsQuery}
-    ) statementRows
-    WHERE statementRows.[date] IS NOT NULL
-    ORDER BY statementRows.[date] DESC, statementRows.sortOrder DESC, statementRows.refNo DESC
-  `;
-
-  const result = await executeReadonlyQuery(query, (request) => bindStatementOptions(request, id, options));
-  return result.recordset || [];
+  const result = await executeReadonlyQuery(supplierStatementQuery(dateRange),
+    (request) => bindStatementOptions(request, id, options));
+  return supplierStatementRows(result.recordset || [], { showArchived, dateRange });
 }
 
 export async function getSupplierDiagnostics(id) {
